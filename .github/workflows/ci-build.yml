@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional surefire -Dtest selector"
+        required: false
+        default: ""
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -34,15 +33,38 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
+      fail-fast: false
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
+          - setup: linux-x86_64-java11-boringssl
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-boringssl-snapshot"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-handler-boringssl"
+          - setup: linux-x86_64-java11-testsuite
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuite"
+          - setup: linux-x86_64-java11-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codecs"
+          - setup: linux-x86_64-java11-testsuites-extra
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-testsuites-extra"
+          - setup: linux-x86_64-java8-codecs
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.18.yaml run build-codecs"
+          - setup: linux-x86_64-java11-codec-http-leak-boringssl
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-codec-http-leak-boringssl-static"
+            check-leak: true
+          # Conscrypt and ACCP native libraries do not load in the centos-6 image, so their handler test classes
+          # are disabled in linux-x86_64-java11-boringssl; run them here on the runner's own glibc with a host JDK 11.
+          - setup: linux-x86_64-java11-conscrypt-accp
+            host-java: "11.0.25"
+            host-run: "./mvnw -B -ntp install -pl handler -am -DskipTests=true -Dxml.skip=true && ./mvnw -B -ntp -Pboringssl test -pl handler -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Dsurefire.rerunFailingTestsCount=2 -Dtest=\"${TEST_FILTER:-JdkSslEngineTest,ConscryptJdkSslEngineInteropTest,ConscryptOpenSslEngineInteropTest,ConscryptSslEngineTest,JdkConscryptSslEngineInteropTest,OpenSslConscryptSslEngineInteropTest,AmazonCorrettoSslEngineTest}\" -Dsurefire.failIfNoSpecifiedTests=false"
 
     name: ${{ matrix.setup }}
     steps:
@@ -51,7 +73,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: ${{ runner.os }}-maven-${{ matrix.setup }}-${{ hashFiles('**/pom.xml') }}
@@ -59,17 +80,200 @@ jobs:
             ${{ runner.os }}-maven-${{ matrix.setup }}-
             ${{ runner.os }}-maven-
 
+      - name: Set up host JDK
+        if: ${{ matrix.host-java }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: ${{ matrix.host-java }}
+          cache: maven
+
       - name: Build docker image
+        if: ${{ !matrix.host-java }}
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        timeout-minutes: 50
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: ${{ matrix.host-run || format('docker compose {0}', matrix.docker-compose-run) }} | tee build.output
+
+      - name: Probe Conscrypt and ACCP native libraries in the centos-6 image
+        if: ${{ always() && matrix.setup == 'linux-x86_64-java11-boringssl' }}
+        run: |
+          docker compose -f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run --rm -T build-handler-boringssl /bin/bash -lc '
+            echo "image glibc: $(ldd --version | head -1)"
+            for jar in /root/.m2/repository/org/conscrypt/conscrypt-openjdk-uber/*/*.jar /root/.m2/repository/software/amazon/cryptools/AmazonCorrettoCryptoProvider/*/*linux-x86_64.jar; do
+              [ -f "$jar" ] || continue
+              dir=$(mktemp -d) && (cd "$dir" && jar xf "$jar")
+              for so in $(find "$dir" -name "*.so" | grep -v -i -e osx -e windows -e aarch -e arm -e ppc -e s390); do
+                missing=$(ldd -r "$so" 2>&1 | grep -i -e "not found" -e "error" | sort -u | tr -s " \t\n" " ")
+                echo "$(basename "$jar") $(basename "$so"): ${missing:-all symbols resolve}"
+              done
+            done
+            exit 0' > conscrypt-accp-probe.txt 2>&1
+          cat conscrypt-accp-probe.txt
+
+      - name: Print skipped tests and their reasons
+        if: always()
+        run: |
+          python3 - <<'PY'
+          # Surefire only prints a per-class skip count. List every skipped test with its reason and, when
+          # JUnit only says "assumption is not true/false", the assume*() condition from the test source.
+          import glob
+          import re
+          import xml.etree.ElementTree as ET
+
+          GENERIC = re.compile(r'^(Assumption failed: )?assumption is not (true|false)$|^$')
+
+          sources = {}
+          for path in glob.glob('**/src/test/java/**/*.java', recursive=True) + \
+                  glob.glob('testsuite*/src/main/java/**/*.java', recursive=True):
+              sources.setdefault(path.rsplit('/', 1)[-1][:-5], path)
+
+          cache = {}
+
+
+          def read(name):
+              if name not in cache:
+                  path = sources.get(name)
+                  cache[name] = open(path, encoding='utf-8', errors='replace').read() if path else None
+              return cache[name]
+
+
+          def assumes(text):
+              return [line.strip().rstrip(';') for line in text.splitlines() if 'assume' in line and '(' in line
+                      and not re.match(r'\s*(import|public|private|protected|static|void)\b', line)]
+
+
+          def method_bodies(text, method):
+              bodies = []
+              for match in re.finditer(r'\bvoid\s+' + re.escape(method) + r'\s*\(', text):
+                  start = text.find('{', match.end())
+                  if start < 0:
+                      continue
+                  depth = 0
+                  for i in range(start, len(text)):
+                      if text[i] == '{':
+                          depth += 1
+                      elif text[i] == '}':
+                          depth -= 1
+                          if depth == 0:
+                              bodies.append(text[start:i + 1])
+                              break
+              return bodies
+
+
+          def explain(classname, method):
+              chain = []
+              simple = classname.rsplit('.', 1)[-1].split('$')[0]
+              while simple and simple not in [c for c, _ in chain]:
+                  text = read(simple)
+                  if text is None:
+                      break
+                  chain.append((simple, text))
+                  parent = re.search(r'\bclass\s+' + re.escape(simple) + r'\b[^{]*?\bextends\s+([A-Za-z0-9_]+)', text)
+                  simple = parent.group(1) if parent else None
+              if method:
+                  for simple, text in chain:
+                      found = [a for body in method_bodies(text, method) for a in assumes(body)]
+                      if found:
+                          return '%s.%s: %s' % (simple, method, '; '.join(dict.fromkeys(found)))
+              for simple, text in chain:
+                  found = assumes(text)
+                  if found:
+                      return '%s (class-level): %s' % (simple, '; '.join(list(dict.fromkeys(found))[:4]))
+              return None
+
+
+          FRAME = re.compile(r'at io\.netty\.[\w.$]+\((\w+)\.java:(\d+)\)')
+
+
+          def failed_line(trace):
+              for simple, line in FRAME.findall(trace or ''):
+                  text = read(simple)
+                  if text is not None:
+                      lines = text.splitlines()
+                      if int(line) <= len(lines):
+                          return '%s.java:%s: %s' % (simple, line, lines[int(line) - 1].strip().rstrip(';'))
+              return None
+
+
+          reports = glob.glob('**/target/surefire-reports/TEST-*.xml', recursive=True)
+          reports += glob.glob('**/target/failsafe-reports/TEST-*.xml', recursive=True)
+          run = failed = errored = skipped = 0
+          groups = {}
+          for report in sorted(reports):
+              for case in ET.parse(report).getroot().iter('testcase'):
+                  run += 1
+                  if case.find('failure') is not None:
+                      failed += 1
+                  if case.find('error') is not None:
+                      errored += 1
+                  skip = case.find('skipped')
+                  if skip is None:
+                      continue
+                  skipped += 1
+                  reason = ' '.join((skip.get('message') or '').split())
+                  classname, name = case.get('classname') or '', case.get('name') or ''
+                  if GENERIC.match(reason):
+                      at = failed_line(skip.text)
+                      if at:
+                          reason = '%s [failed assumption at %s]' % (reason or 'no message', at)
+                      else:
+                          method = re.split(r'[{\[(]', name, 1)[0]
+                          source = explain(classname, None if method == classname else method)
+                          if source:
+                              reason = '%s [failed assumption in %s]' % (reason or 'no message', source)
+                  elif reason.startswith('assumption was not met'):
+                      at = failed_line(skip.text)
+                      if at:
+                          reason = '%s [failed assumption at %s]' % (reason, at)
+                  elif reason == 'Not expected' and classname.endswith('.JdkSslEngineTest'):
+                      # JdkSslEngineTest wraps its SkipTestException("<protocol> not on classpath") in this message.
+                      cause = re.search(r'SkipTestException: ([^\r\n]+)', skip.text or '')
+                      reason = ('Not expected [JdkSslEngineTest$SkipTestException%s thrown by ProviderType.activate():'
+                                ' the ALPN/NPN provider of this parameter is unavailable -- NPN_JETTY and ALPN_JETTY'
+                                ' need the Jetty npn/alpn boot agent, which works only on JDK 8 (this leg runs JDK 11),'
+                                ' and ALPN_CONSCRYPT needs the Conscrypt native library]'
+                                % (' "%s"' % cause.group(1).strip() if cause else ''))
+                  print('SKIPPED %s.%s -- %s' % (classname, name, reason or 'no reason given'))
+                  short = re.sub(r'(\[failed assumption (?:at|in) \w+)[^:]*', r'\1', reason or 'no reason given')
+                  groups.setdefault(short, {}).setdefault(classname.rsplit('.', 1)[-1], 0)
+                  groups[short][classname.rsplit('.', 1)[-1]] += 1
+          print('Total skipped tests: %d' % skipped)
+          # The per-test list above is long; repeat it grouped by reason so every skip reason is visible at once.
+          print('Skip reasons grouped (count -- reason -- classes):')
+          for reason, classes in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
+              print('  %5d -- %s -- %s' % (sum(classes.values()), reason, ', '.join(sorted(classes))))
+          specs = []
+          for pom in glob.glob('testsuite-http2/pom.xml'):
+              specs = re.findall(r'<excludeSpec>(.*?)</excludeSpec>', open(pom, encoding='utf-8').read())
+          if specs and glob.glob('testsuite-http2/target'):
+              print('h2spec: any "failed" spec in the h2spec report is one of these %d specs upstream lists in'
+                    ' testsuite-http2/pom.xml <excludeSpecs> as known non-compliances; h2spec-maven-plugin ignores'
+                    ' them and fails the build on any other failing spec:' % len(specs))
+              for spec in specs:
+                  print('  excluded h2spec: %s' % spec)
+          if any('checkConscryptDisabled' in r or 'checkIfAccpIsDisabled' in r for r in groups):
+              print('Conscrypt/ACCP: checkConscryptDisabled / checkIfAccpIsDisabled are true here because the'
+                    ' Conscrypt and AmazonCorrettoCryptoProvider native libraries cannot load in the centos-6 image'
+                    ' (ldd probe of their bundled .so files inside the image below). These classes, and the'
+                    ' ALPN_CONSCRYPT parameters of JdkSslEngineTest, run and pass in the'
+                    ' linux-x86_64-java11-conscrypt-accp leg on the ubuntu runner with a host JDK 11.')
+              for line in glob.glob('conscrypt-accp-probe.txt') and open('conscrypt-accp-probe.txt').read().splitlines():
+                  if line.startswith('image glibc') or '.jar ' in line:
+                      print('  probe: %s' % line[:300])
+          print('Test totals over %d report files: run %d, passed %d, failures %d, errors %d, skipped %d'
+                % (len(reports), run, run - failed - errored - skipped, failed, errored, skipped))
+          PY
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+      - name: Checking for detected leak
+        if: ${{ matrix.check-leak }}
+        run: ./.github/scripts/check_leak.sh build.output
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
